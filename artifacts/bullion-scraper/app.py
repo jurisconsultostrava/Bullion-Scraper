@@ -1472,6 +1472,46 @@ def scrape_route():
     })
 
 
+@app.route("/export/xml")
+def export_xml_route():
+    """Download a fresh XML feed. Defaults to AurumPro's gold-bar catalog."""
+    from xml_export import to_xml
+
+    catalog_sources = {
+        "aurumpro": "https://www.aurumpro.cz/zlate-slitky",
+        "stonex": "https://stonexbullion.com/en/gold/",
+    }
+    source = request.args.get("source", "aurumpro").strip().lower()
+    if source not in catalog_sources:
+        return jsonify({"error": "Unsupported source", "supported": sorted(catalog_sources)}), 400
+    currency = request.args.get("currency", "CZK").strip().upper()
+    if currency not in STONEX_CURRENCIES:
+        return jsonify({"error": "Unsupported currency"}), 400
+
+    # Reuse the exact existing scraping pipeline, including its vendor adapters,
+    # price normalization, pagination and availability handling.
+    with app.test_request_context("/scrape", query_string={
+        "url": catalog_sources[source], "currency": currency,
+    }):
+        result = scrape_route()
+    if isinstance(result, tuple):
+        response, status = result[0], result[1]
+    else:
+        response, status = result, result.status_code
+    if status != 200:
+        return response, status
+    data = response.get_json()
+    if not isinstance(data, dict):
+        return jsonify({"error": "Scraper did not return JSON"}), 502
+    if not data.get("products"):
+        return jsonify({"error": "Scraper returned no products; refusing empty XML feed"}), 502
+    xml = to_xml(data)
+    return Response(
+        xml, status=200, mimetype="application/xml",
+        headers={"Content-Disposition": f'inline; filename="bullion-{source}.xml"'},
+    )
+
+
 @app.route("/parse", methods=["POST"])
 def parse_route():
     html = request.get_data(as_text=True)
