@@ -1330,6 +1330,59 @@ def fetch_route():
     except FetchError as e:
         return Response(f"Fetch error: {e}", status=502, mimetype="text/plain")
 
+@app.route("/stonex/product/<product_number>")
+def stonex_product_price(product_number):
+    """Lookup a StoneX catalog SKU and return its CZK/EUR price without scraping PDF."""
+    product_number = product_number.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9._-]{1,40}", product_number):
+        return jsonify({"error": "Invalid product number"}), 400
+    currency = request.args.get("currency", "CZK").strip().upper()
+    if currency not in STONEX_CURRENCIES:
+        return jsonify({"error": "Unsupported currency"}), 400
+
+    # Metal Pool products may not appear in the ordinary gold-bar listing.
+    paths = ("/en/gold-metal_pool/", "/en/gold/", "/en/")
+    checked = 0
+    errors = []
+    for path in paths:
+        try:
+            body = {"url": path, "page": 1, "term": product_number}
+            catalog = _stonex_api_page(body, currency)
+            last_page = min(int((catalog.get("paginator") or {}).get("last_page") or 1), STONEX_API_MAX_PAGES)
+            for page in range(1, last_page + 1):
+                if page > 1:
+                    body["page"] = page
+                    catalog = _stonex_api_page(body, currency)
+                checked += 1
+                for item in catalog.get("products") or []:
+                    sku = str(item.get("part_number") or "").strip().upper()
+                    if sku != product_number:
+                        continue
+                    raw = _stonex_api_product_to_raw(item)
+                    raw["_currency"] = currency
+                    product = normalize_product(raw, "stonex", "https://stonexbullion.com" + path)
+                    return jsonify({
+                        "found": True,
+                        "product_number": product_number,
+                        "currency": currency,
+                        "price": product.get("price"),
+                        "product": product,
+                        "source": "stonex_catalog_api",
+                        "pages_checked": checked,
+                    })
+        except Exception as exc:
+            logger.warning("StoneX SKU lookup failed for %s on %s: %s", product_number, path, exc)
+            errors.append(path)
+
+    if errors:
+        return jsonify({"found": False, "product_number": product_number,
+                        "error": "StoneX API unavailable for one or more catalog paths",
+                        "pages_checked": checked}), 502
+    return jsonify({"found": False, "product_number": product_number,
+                    "error": "Product not found in searched StoneX catalog pages",
+                    "pages_checked": checked}), 404
+
+
 @app.route("/scrape")
 def scrape_route():
     url = request.args.get("url", "").strip()
